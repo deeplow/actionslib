@@ -42,6 +42,8 @@ runs:
         git fetch --no-tags --depth=1 origin "$BASE"
       fi
 
+  # -E and -s ignore the caller's Python settings, like -I, but -I would also keep the
+  # script from importing the files next to it.
   - name: Trace mitigations
     shell: bash
     env:
@@ -49,6 +51,6 @@ runs:
       TRACE_PATH: ${{ inputs.path }}
       TRACE_BASE: ${{ inputs.base }}
     run: >-
-      "$PYTHON" -I "$GITHUB_ACTION_PATH/trace_mitigations.py"
+      "$PYTHON" -E -s "$GITHUB_ACTION_PATH/trace_mitigations.py"
       --path="$TRACE_PATH"
       --base="$TRACE_BASE"

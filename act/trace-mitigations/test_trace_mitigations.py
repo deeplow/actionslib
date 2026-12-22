@@ -14,6 +14,10 @@ import unittest
 from pathlib import Path
 
 import trace_mitigations as tm
+from languages.common import TaggedTest
+from languages.javascript import scan_javascript
+from languages.python import scan_python
+from languages.rust import scan_rust
 
 # Keep the developer's git config (signing, hooks, and so on) out of test repos.
 GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
@@ -48,7 +52,7 @@ BASE_FILES = {
 
 
 def scan(source: str) -> tm.Scan:
-    return tm.scan_python("tests/test_x.py", textwrap.dedent(source).encode())
+    return scan_python("tests/test_x.py", textwrap.dedent(source).encode())
 
 
 def found(result: tm.Scan) -> list[tuple[str, str, int, str | None]]:
@@ -206,7 +210,8 @@ def scan_comments(
     path: str, source: str
 ) -> tuple[list[tuple[str, str, int, str | None]], list[tuple[int, str]], list[tuple[int, str]]]:
     """Return the tagged tests, and the (line, message) of each error and warning."""
-    result = tm.scan_comment_tags(path, textwrap.dedent(source))
+    scan_file = scan_rust if path.endswith(".rs") else scan_javascript
+    result = scan_file(path, textwrap.dedent(source).encode())
     return (
         found(result),
         [(p.line, p.message) for p in result.errors],
@@ -396,7 +401,7 @@ class TestCompare(unittest.TestCase):
     def fake_scan(*specs: tuple[str, str | None]) -> tm.Scan:
         return tm.Scan(
             tests=[
-                tm.TaggedTest(m, "t.py", f"test_{i}", i, x) for i, (m, x) in enumerate(specs)
+                TaggedTest(m, "t.py", f"test_{i}", i, x) for i, (m, x) in enumerate(specs)
             ]
         )
 
