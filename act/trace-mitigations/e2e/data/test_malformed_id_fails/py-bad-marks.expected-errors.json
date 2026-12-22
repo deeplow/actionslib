@@ -1,0 +1,6 @@
+[
+  [3, "this mitigates mark has no mitigation IDs"],
+  [4, "this mitigates mark has no mitigation IDs"],
+  [5, "not a mitigation ID (like MITIG1) in this mitigates mark: 'MITG5'"],
+  [5, "not a mitigation ID (like MITIG1) in this mitigates mark: SOME_ID"]
+]

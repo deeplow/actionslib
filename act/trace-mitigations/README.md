@@ -115,5 +115,5 @@ To run the script or its tests locally:
 python3 act/trace-mitigations/trace_mitigations.py --path ../securedrop --base origin/develop
 python3 act/trace-mitigations/trace_mitigations.py --path ../securedrop \
     --repo-name freedomofpress/securedrop --json-output securedrop.json
-python3 -m unittest discover -s act/trace-mitigations
+python3 -m pytest act/trace-mitigations  # needs pytest
 ```

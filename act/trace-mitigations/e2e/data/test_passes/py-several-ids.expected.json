@@ -1,0 +1,5 @@
+{
+  "MITIG1": [["test_x", 6]],
+  "MITIG2": [["test_x", 6]],
+  "MITIGQW12": [["test_x", 6]]
+}

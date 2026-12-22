@@ -1,0 +1,4 @@
+[
+  [1, "this mitigates: tag has no mitigation IDs"],
+  [2, "not a mitigation ID (like MITIG1) in this mitigates: tag: MITG10"]
+]

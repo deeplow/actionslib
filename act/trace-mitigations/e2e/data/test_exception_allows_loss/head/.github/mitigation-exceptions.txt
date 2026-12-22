@@ -1,0 +1,4 @@
+# Mitigations allowed to have no tagged tests here.
+MITIG1: superseded by MITIG60, see #1234
+
+MITIGQW1 :  tested in openQA only
