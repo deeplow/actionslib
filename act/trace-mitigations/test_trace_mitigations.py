@@ -48,7 +48,7 @@ BASE_FILES = {
 
 
 def scan(source: str) -> tm.Scan:
-    return tm.scan_python("tests/test_x.py", textwrap.dedent(source).encode())
+    return tm.scan_file("tests/test_x.py", textwrap.dedent(source).encode())
 
 
 def found(result: tm.Scan) -> list[tuple[str, str, int, str | None]]:
@@ -130,7 +130,7 @@ class TestPython(unittest.TestCase):
                         pass
             """
         )
-        self.assertEqual(
+        self.assertCountEqual(
             [(t.mitigation, t.test) for t in result.tests],
             [
                 ("MITIG56", "test_modules"),
@@ -201,12 +201,44 @@ class TestPython(unittest.TestCase):
             {"MITIG1": "skip", "MITIG2": "xfail"},
         )
 
+    def test_where_marks_can_be(self):
+        for source, tests, warnings in (
+            (
+                '@pytest.mark.parametrize("a", [\n'
+                '    pytest.param(1, marks=pytest.mark.mitigates("MITIG1")),\n'
+                "])\n"
+                "def test_x(a): pass",
+                [("MITIG1", "test_x", 4, None)],
+                0,
+            ),
+            (
+                '@pytest.mark.mitigates("MITIG1")\nclass TestX:\n    def helper(self): pass',
+                [("MITIG1", "tag at line 1", 1, None)],
+                1,
+            ),
+            ('# @pytest.mark.mitigates("MITIG1")\ndef test_x(): pass', [], 1),
+            ('S = """\n@pytest.mark.mitigates("MITIG1")\ndef test_x(): pass\n"""', [], 1),
+            # A skipped test doesn't affect the ones after it.
+            (
+                "class TestX:\n"
+                "    @pytest.mark.skip\n"
+                "    def test_a(self): pass\n"
+                '    @pytest.mark.mitigates("MITIG1")\n'
+                "    def test_b(self): pass",
+                [("MITIG1", "TestX::test_b", 5, None)],
+                0,
+            ),
+        ):
+            with self.subTest(source):
+                result = scan(source)
+                self.assertEqual((found(result), len(result.warnings)), (tests, warnings))
+
 
 def scan_comments(
     path: str, source: str
 ) -> tuple[list[tuple[str, str, int, str | None]], list[tuple[int, str]], list[tuple[int, str]]]:
     """Return the tagged tests, and the (line, message) of each error and warning."""
-    result = tm.scan_comment_tags(path, textwrap.dedent(source))
+    result = tm.scan_file(path, textwrap.dedent(source).encode())
     return (
         found(result),
         [(p.line, p.message) for p in result.errors],
@@ -259,12 +291,12 @@ class TestRust(unittest.TestCase):
 
                 // mitigates: MITIG10
                 #[rstest]
-                fn test_not_recognized() {}
+                fn test_rstest() {}
 
                 // mitigates: MITIG11
                 #[rstest]
                 #[ignore]
-                fn test_not_recognized_ignored() {}
+                fn test_rstest_ignored() {}
 
                 // mitigates: MITIG12
                 mod nested {
@@ -283,21 +315,34 @@ class TestRust(unittest.TestCase):
                 ("MITIG4", "test_qubesdb", 16, "ignore"),
                 ("MITIG5", "test_ignored", 21, "ignore"),
                 ("MITIG6", "tag at line 23", 23, None),
-                ("MITIG7", "tag at line 26", 26, None),
+                ("MITIG7", "test_after_blank_line", 29, None),
                 ("MITIG8", "test_tag_after_attribute", 33, None),
                 ("MITIG9", "test_ignore_before_tag", 38, "ignore"),
-                ("MITIG10", "tag at line 40", 40, None),
-                ("MITIG11", "tag at line 44", 44, "ignore"),
-                ("MITIG12", "tag at line 49", 49, None),
+                ("MITIG10", "test_rstest", 42, None),
+                ("MITIG11", "test_rstest_ignored", 47, "ignore"),
+                ("MITIG12", "test_in_mod", 52, None),
             ],
         )
         self.assertEqual(
             problems,
             [(6, "not a mitigation ID (like MITIG1) in this mitigates: tag: not-an-id")],
         )
-        self.assertEqual([line for line, _ in warnings], [23, 26, 40, 44, 49])
+        self.assertEqual([line for line, _ in warnings], [23])
         self.assertIn('no recognized test directly below this mitigates: tag', warnings[0][1])
         self.assertIn('so it counts as "tag at line 23"', warnings[0][1])
+
+    def test_where_ignore_can_be(self):
+        for source in (
+            "// mitigates: MITIG1\n#[test] #[ignore]\nfn a() {}",
+            "#[cfg_attr(\n    ci,\n    ignore\n)]\n// mitigates: MITIG1\n#[test]\nfn a() {}",
+            '// mitigates: MITIG1\n#[test]\n#[ignore = "see [1"]\nfn a() {}',
+            "// mitigates: MITIG1\n#[test]\n#[ignore]\n\nfn a() {}",
+            "#[test]\n#[ignore]\n// note\n// mitigates: MITIG1\n\nfn a() {}",
+        ):
+            with self.subTest(source):
+                result, problems, warnings = scan_comments("a.rs", source)
+                self.assertEqual([(t[0], t[1], t[3]) for t in result], [("MITIG1", "a", "ignore")])
+                self.assertEqual((problems, warnings), ([], []))
 
 
 class TestJavaScript(unittest.TestCase):
@@ -333,7 +378,7 @@ class TestJavaScript(unittest.TestCase):
               xit('is disabled', () => {});
 
               // mitigates: MITIG7
-              describe.sequential("a group", () => {});
+              describe.sequential("a group", () => { it("is in a group", () => {}); });
 
               // A comment that only says mitigates: MITIG8 in passing.
               it("is not tagged", () => {});
@@ -356,7 +401,7 @@ class TestJavaScript(unittest.TestCase):
                 ("MITIG4", 'skips ${"in CI"}', 21, "skipIf"),
                 ("MITIG5", "later", 24, "todo"),
                 ("MITIG6", "is disabled", 27, "xit"),
-                ("MITIG7", "a group", 30, None),
+                ("MITIG7", "is in a group", 30, None),
                 ("MITIG9", "tag at line 35", 35, None),
                 ("MITIG11", "has bad tags", 40, None),
             ],
@@ -369,6 +414,56 @@ class TestJavaScript(unittest.TestCase):
             ],
         )
         self.assertEqual([line for line, _ in warnings], [35])
+
+    def test_skip_forms(self):
+        for code, excluded_by in (
+            ('it.skip<Ctx>("x", () => {});', "skip"),
+            ('it.skip.each`\n  a\n  ${1}\n`("x", () => {});', "skip"),
+            ('xit.each`\n  a\n  ${1}\n`("x", () => {});', "xit"),
+            ('it<Ctx>("x", () => {});', None),
+            ('it.each`\n  a\n  ${1}\n`("x", () => {});', None),
+        ):
+            with self.subTest(code):
+                result = scan_comments("a.test.ts", f"// mitigates: MITIG1\n{code}\n")
+                self.assertEqual(result, ([("MITIG1", "x", 2, excluded_by)], [], []))
+
+    def test_where_tags_can_be(self):
+        for path, source, tests in (
+            ("a.ts", "// mitigates: MITIG1\nit(\"says 'x'\", f);", [("MITIG1", "says 'x'", 2, None)]),
+            ("a.ts", '// mitigates: MITIG1\nit("", f);', [("MITIG1", "", 2, None)]),
+            (
+                "a.ts",
+                '// mitigates: MITIG1\ndescribe("g", () => {\n  it("x", f);\n  it.skip("y", f);\n});',
+                [("MITIG1", "x", 3, None), ("MITIG1", "y", 4, "skip")],
+            ),
+            (
+                "a.ts",
+                'describe.skip("g", () => {\n  // mitigates: MITIG1\n  it("x", f);\n});',
+                [("MITIG1", "x", 3, "skip")],
+            ),
+            ("a.ts", "// mitigates: MITIG1\nit;", [("MITIG1", "tag at line 1", 1, None)]),
+            ("a.ts", "// mitigates: MITIG1\nit();", [("MITIG1", "it();", 2, None)]),
+            (
+                "a.ts",
+                'it.skip("x", f);\n// mitigates: MITIG1\nit("y", f);',
+                [("MITIG1", "y", 3, None)],
+            ),
+            ("a.js", "const s = `\n// mitigates: MITIG1\n`;", []),
+        ):
+            with self.subTest(source):
+                self.assertEqual(scan_comments(path, source)[0], tests)
+
+    def test_finds_tags_after_unknown_syntax(self):
+        # Valid TypeScript that tree-sitter doesn't know, as used in securedrop-client.
+        mock = """
+            vi.mock("b", async (importOriginal) => {
+              const actual = await importOriginal<typeof import("b")>();
+              return { ...actual };
+            });
+            // mitigates: MITIG1
+            it.skip("x", f);
+            """
+        self.assertEqual(scan_comments("a.ts", mock), ([("MITIG1", "x", 7, "skip")], [], []))
 
 
 class TestExceptions(unittest.TestCase):
@@ -488,15 +583,15 @@ class TestGit(unittest.TestCase):
         code, _, _ = self.run_script("--base", "HEAD^1")
         self.assertEqual(code, 0)
 
-    def test_unparsable_files(self):
-        # A file that only mentions the word in prose is never parsed.
+    def test_malformed_tags(self):
+        # A file that only mentions the word in prose has no tags.
         self.commit({"scripts/old.py": "print 'this mitigates nothing'\n"})
         code, _, _ = self.run_script("--base", self.base)
         self.assertEqual(code, 0)
 
-        # A tagged file that can't be parsed fails the scan.
+        # A tag with a malformed ID fails the scan.
         self.commit(
-            {"securedrop/tests/test_apparmor.py": '@pytest.mark.mitigates("MITIG2")\ndef test_profile(:\n'}
+            {"securedrop/tests/test_apparmor.py": '@pytest.mark.mitigates("MITG2")\ndef test_profile(): pass\n'}
         )
         broken = self.git("rev-parse", "HEAD")
         code, stdout, summary = self.run_script("--base", self.base)
@@ -504,13 +599,27 @@ class TestGit(unittest.TestCase):
         self.assertIn("::error file=securedrop/tests/test_apparmor.py", stdout)
         self.assertIn("**Result: error.**", summary)
 
-        # The same file broken at base only warns, so it can't block its own fix.
+        # The same tag at base only warns, so it can't block its own fix.
         self.commit(
             {"securedrop/tests/test_apparmor.py": BASE_FILES["securedrop/tests/test_apparmor.py"]}
         )
         code, stdout, _ = self.run_script("--base", broken)
         self.assertEqual(code, 0)
         self.assertIn("::warning file=securedrop/tests/test_apparmor.py", stdout)
+
+    def test_tag_hidden_by_syntax_error(self):
+        # The unclosed quotes turn the tag into part of a string.
+        result = scan('S = """\n@pytest.mark.mitigates("MITIG1")\ndef test_x(): pass')
+        self.assertEqual((result.tests, [p.line for p in result.errors]), ([], [2]))
+
+    def test_syntax_error_does_not_lose_tags(self):
+        self.commit(
+            {"securedrop/tests/test_apparmor.py": '@pytest.mark.mitigates("MITIG2")\ndef test_profile(:\n'}
+        )
+        code, stdout, summary = self.run_script("--base", self.base)
+        self.assertEqual(code, 0)
+        self.assertNotIn("::", stdout)
+        self.assertNotIn("fewer tests", summary)
 
     def test_comment_tags(self):
         self.commit(

@@ -22,13 +22,13 @@ inputs:
 runs:
   using: composite
   steps:
-  # The newest Python parses any syntax the scanned tests might use.
+  # Pinned because tree-sitter needs a wheel for each new version of Python.
   # update-environment: false keeps it off the caller's PATH.
   - name: Install python
     id: python
     uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
     with:
-      python-version: '3.x'
+      python-version: '3.15'
       update-environment: false
 
   - name: Fetch base revision
@@ -42,13 +42,22 @@ runs:
         git fetch --no-tags --depth=1 origin "$BASE"
       fi
 
-  - name: Trace mitigations
+  # A virtual environment keeps the dependencies out of the caller's Python.
+  - name: Install dependencies
     shell: bash
     env:
       PYTHON: ${{ steps.python.outputs.python-path }}
+    run: |
+      "$PYTHON" -I -m venv "$RUNNER_TEMP/trace-mitigations"
+      "$RUNNER_TEMP/trace-mitigations/bin/python" -I -m pip install --isolated --quiet \
+        --require-hashes --only-binary :all: -r "$GITHUB_ACTION_PATH/requirements.txt"
+
+  - name: Trace mitigations
+    shell: bash
+    env:
       TRACE_PATH: ${{ inputs.path }}
       TRACE_BASE: ${{ inputs.base }}
     run: >-
-      "$PYTHON" -I "$GITHUB_ACTION_PATH/trace_mitigations.py"
+      "$RUNNER_TEMP/trace-mitigations/bin/python" -I "$GITHUB_ACTION_PATH/trace_mitigations.py"
       --path="$TRACE_PATH"
       --base="$TRACE_BASE"

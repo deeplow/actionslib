@@ -9,7 +9,6 @@ details.
 """
 
 import argparse
-import ast
 import dataclasses
 import json
 import os
@@ -17,15 +16,19 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from typing import NamedTuple
+
+import tree_sitter_python
+import tree_sitter_rust
+import tree_sitter_typescript
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 TAG = "mitigates"
 EXCEPTIONS_FILE = ".github/mitigation-exceptions.txt"
 
 ID_RE = re.compile(r"MITIG(QW)?(\d+)")
-
-PYTEST_EXCLUDING_MARKS = ("skip", "skipif", "xfail")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,287 +64,169 @@ class Scan:
         return Counter(t.mitigation for t in self.tests if t.covered)
 
 
-# Python
-
-
-def _pytest_marks(expr: ast.expr) -> Iterator[tuple[str, ast.Call | None]]:
-    """Yield (name, call) for each ``pytest.mark.<name>`` in a decorator or pytestmark."""
-    if isinstance(expr, (ast.List, ast.Tuple)):
-        for element in expr.elts:
-            yield from _pytest_marks(element)
-        return
-    call = expr if isinstance(expr, ast.Call) else None
-    dotted = ast.unparse(call.func if call else expr)
-    if dotted.startswith("pytest.mark."):
-        yield dotted.removeprefix("pytest.mark."), call
-
-
-def _read_marks(
-    path: str, exprs: Iterable[ast.expr], errors: list[Problem]
-) -> tuple[list[str], str | None]:
-    """Return the mitigation IDs and the excluding mark (if any) in these marks.
-
-    A mark that can't be parsed as a mitigation ID is reported as an error.
-    """
-    ids: list[str] = []
-    excluded_by = None
-    for expr in exprs:
-        for name, call in _pytest_marks(expr):
-            if name == TAG:
-                args = call.args if call else []
-                if not args:
-                    line = (call or expr).lineno
-                    errors.append(Problem(path, line, f"this {TAG} mark has no mitigation IDs"))
-                for arg in args:
-                    if (
-                        isinstance(arg, ast.Constant)
-                        and isinstance(arg.value, str)
-                        and ID_RE.fullmatch(arg.value)
-                    ):
-                        ids.append(arg.value)
-                    else:
-                        errors.append(
-                            Problem(
-                                path,
-                                arg.lineno,
-                                f"not a mitigation ID (like MITIG1) in this {TAG} mark: "
-                                f"{ast.unparse(arg)}",
-                            )
-                        )
-            elif name in PYTEST_EXCLUDING_MARKS and excluded_by is None:
-                excluded_by = name
-    return ids, excluded_by
-
-
-def _pytestmark(body: list[ast.stmt]) -> list[ast.expr]:
-    return [
-        stmt.value
-        for stmt in body
-        if isinstance(stmt, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets)
-    ]
-
-
-def _walk_python(
-    path: str,
-    body: list[ast.stmt],
-    prefix: str,
-    outer_ids: list[str],
-    outer_excluded: str | None,
-    result: Scan,
-) -> None:
-    # Marks on a module or class reach every test* function inside it, as they do
-    # in pytest. A function's own marks apply to it whatever its name.
-    for node in body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            ids, excluded_by = _read_marks(path, node.decorator_list, result.errors)
-            if node.name.startswith("test"):
-                ids += outer_ids
-            for mitigation in dict.fromkeys(ids):
-                result.tests.append(
-                    TaggedTest(
-                        mitigation,
-                        path,
-                        prefix + node.name,
-                        node.lineno,
-                        excluded_by or outer_excluded,
-                    )
-                )
-        elif isinstance(node, ast.ClassDef):
-            ids, excluded_by = _read_marks(
-                path, [*node.decorator_list, *_pytestmark(node.body)], result.errors
-            )
-            _walk_python(
-                path,
-                node.body,
-                f"{prefix}{node.name}::",
-                ids + outer_ids,
-                excluded_by or outer_excluded,
-                result,
-            )
-
-
-def scan_python(path: str, source: bytes) -> Scan:
-    result = Scan()
-    try:
-        tree = ast.parse(source, filename=path)
-    except (SyntaxError, ValueError) as e:
-        line = getattr(e, "lineno", None) or 1
-        result.errors.append(Problem(path, line, f"cannot parse this file: {e}"))
-        return result
-    ids, excluded_by = _read_marks(path, _pytestmark(tree.body), result.errors)
-    _walk_python(path, tree.body, "", ids, excluded_by, result)
-    return result
-
-
-# Rust and JS/TS
+# Scanning
 #
-# These tests are tagged with a comment directly above them. The standard library
-# can't parse either language, so the scan works line by line: only comments, more
-# tags, and (in Rust) attributes may sit between a tag and its test.
+# A tag is a comment or decorator. It applies to the test below it, or to every test inside
+# what's below it, such as a class. So does anything that skips a test.
 
 
-JS_GLOBS = ("*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts")
+class Syntax(NamedTuple):
+    """What the scan needs to know about a language."""
 
-_COMMENT_RE = re.compile(r"^\s*(?://|/\*|\*)")
-_COMMENT_TAG_RE = re.compile(rf"^\s*(?://+!?|/\*+!?|\*)\s*{TAG}:(?P<ids>.*?)(?:\*/)?\s*$")
+    language: Language
+    # A tree-sitter query for each @test, and its @name.
+    tests: str
+    # Matches the start of a test, of what it's inside, or of a decorator or attribute on
+    # either, if it skips the test. The group is the reason.
+    skip: re.Pattern[bytes]
+    # Matches a tag, which has to be in this type of node rather than, say, in a string.
+    tag: re.Pattern[bytes]
+    tag_node: str
+    # How to describe a tag, and what's expected below it.
+    tag_name: str
+    expected: str
+    # Statements that apply to what they're inside, like a decorator on it.
+    inside: tuple[bytes, ...] = ()
+    # The type of node whose name goes before the names of the tests inside it.
+    group: str = ""
 
-_RUST_FN_RE = re.compile(
-    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+(?P<name>\w+)"
+
+MARK_TAG = re.compile(rf"(?P<tag>pytest\.mark\.{TAG}\b)(?:\((?P<ids>[^)]*)\))?".encode())
+COMMENT_TAG = re.compile(
+    rf"^\s*(?://+!?|/\*+!?|\*)\s*(?P<tag>{TAG}:)(?P<ids>.*?)(?:\*/)?\s*$".encode(), re.M
 )
-# #[test], #[tokio::test], and so on.
-_RUST_TEST_RE = re.compile(r"^#\s*\[\s*(?:\w+\s*::\s*)*test\b")
-_RUST_IGNORE_RE = re.compile(r"^#\s*\[\s*(?:ignore\b|cfg_attr\s*\(.*\bignore\b)")
 
-_JS_TEST_RE = re.compile(
-    r"^\s*(?P<fn>x?(?:it|test|describe)|suite)(?P<mods>(?:\s*\.\s*[A-Za-z]+)*)\s*\("
+PYTHON = Syntax(
+    Language(tree_sitter_python.language()),
+    """(function_definition name: (identifier) @name (#match? @name "^test")) @test""",
+    re.compile(rb"(?:@|pytestmark\b.*?)pytest\.mark\.(skip|skipif|xfail)\b", re.S),
+    MARK_TAG,
+    "attribute",
+    f"{TAG} mark",
+    "a test* function",
+    inside=(b"pytestmark",),
+    group="class_definition",
 )
-# Vitest modifiers that keep a test from counting. skipIf and runIf are
-# conditional, and like pytest's skipif they always count as skipped.
-_JS_EXCLUDING_MODS = ("skip", "todo", "fails", "skipIf", "runIf")
-# Modifiers that take their own arguments before the title: it.each([...])("title")
-_JS_CALL_MODS = ("each", "for", "skipIf", "runIf")
-_JS_STRING_RE = re.compile(r"\s*(?P<q>['\"`])(?P<s>(?:\\.|(?!(?P=q)).)*)(?P=q)", re.S)
+RUST = Syntax(
+    Language(tree_sitter_rust.language()),
+    r"""([(attribute_item) (line_comment) (block_comment)]+ @above
+        . (function_item name: (identifier) @name) @test
+        (#any-match? @above "^#\\s*\\[\\s*(\\w+\\s*::\\s*)*(rs)?test\\b"))""",
+    re.compile(rb"#\s*\[\s*(?:cfg_attr\s*\(.*\b)?(ignore)\b", re.S),
+    COMMENT_TAG,
+    "comment",
+    f"{TAG}: tag",
+    "a #[test]-style fn",
+)
+TYPESCRIPT = Syntax(
+    Language(tree_sitter_typescript.language_typescript()),
+    r"""(expression_statement (call_expression
+          function: (_) @function
+          arguments: (arguments . [(string) (template_string)]? @name))
+        (#match? @function "^x?(it|test)\\b")) @test""",
+    # skipIf and runIf are conditional, and like pytest's skipif they always count as skipped.
+    re.compile(
+        rb"(xit|xtest|xdescribe)\b"
+        rb"|(?:it|test|describe|suite)(?:\s*\.\s*\w+)*?\s*\.\s*(skip|todo|fails|skipIf|runIf)\b"
+    ),
+    COMMENT_TAG,
+    RUST.tag_node,
+    RUST.tag_name,
+    "an it or test call",
+)
+# This grammar also parses JavaScript, with or without JSX.
+TSX = TYPESCRIPT._replace(language=Language(tree_sitter_typescript.language_tsx()))
+
+SYNTAXES = {
+    ".py": PYTHON,
+    ".rs": RUST,
+    **dict.fromkeys((".ts", ".mts", ".cts"), TYPESCRIPT),
+    **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".tsx"), TSX),
+}
+
+# What can be above a test and apply to it.
+ATTACHED = ("comment", "line_comment", "block_comment", "attribute_item", "decorator")
 
 
-def _skip_balanced(text: str, start: int) -> int | None:
-    """Return the index just past the ) that closes a ( already open at start."""
-    depth = 1
-    quote = None
-    i = start
-    while i < len(text):
-        char = text[i]
-        if quote:
-            if char == "\\":
-                i += 1
-            elif char == quote:
-                quote = None
-        elif char in "'\"`":
-            quote = char
-        elif char in "([{":
-            depth += 1
-        elif char in ")]}":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return None
+def find_tests(root: Node, syntax: Syntax) -> dict[int, list[tuple[str, int, str | None]]]:
+    """Return the name, line, and what skips it of each test, by the ID of every node that
+    applies to the test."""
+    tests = defaultdict(list)
+    for _, captures in QueryCursor(Query(syntax.language, syntax.tests)).matches(root):
+        [test] = captures["test"]
+        names = [node.text for node in captures.get("name", [test])]
+        excluded_by = None
+        applies = []
+        scope = test
+        while scope:
+            nodes = [node for node in scope.named_children if node.text.startswith(syntax.inside)]
+            above = scope.prev_named_sibling
+            while above and above.type in ATTACHED:
+                nodes.append(above)
+                above = above.prev_named_sibling
+            applies += nodes
+            # A call like it.skip(...) skips itself.
+            if scope.type == "expression_statement":
+                nodes.append(scope)
+            for skip in filter(None, (syntax.skip.match(node.text) for node in nodes)):
+                excluded_by = excluded_by or skip[skip.lastindex].decode()
+            if scope.type == syntax.group:
+                names.insert(0, scope.child_by_field_name("name").text)
+            scope = scope.parent
+        name = b"::".join(names).decode(errors="replace")
+        if name[0] in "'\"`":
+            name = name[1:-1]
+        name = name.partition("\n")[0]
+        for node in applies:
+            tests[node.id].append((name, test.start_point.row + 1, excluded_by))
+    return tests
 
 
-def _js_title(text: str, mods: list[str]) -> str | None:
-    """Return the test's title from the text just past ``it(`` (or ``it.each(``)."""
-    pos = 0
-    if any(mod in _JS_CALL_MODS for mod in mods):
-        end = _skip_balanced(text, 0)
-        match = re.compile(r"\s*\(").match(text, end) if end is not None else None
-        if match is None:
-            return None
-        pos = match.end()
-    match = _JS_STRING_RE.match(text, pos)
-    return match["s"] if match else None
-
-
-def _read_rust_attribute(lines: list[str], start: int) -> tuple[str, int]:
-    """Return an attribute that may span lines, and the index of the line after it."""
-    parts = []
-    depth = 0
-    i = start
-    while i < len(lines):
-        parts.append(lines[i].strip())
-        depth += lines[i].count("[") - lines[i].count("]")
-        i += 1
-        if depth <= 0:
-            break
-    return " ".join(parts), i
-
-
-# the test's name, its line index, and the skip or similar marker that excludes it, if any.
-FoundTest = tuple[str | None, int, str | None]
-
-
-def _rust_test_below(lines: list[str], tag_idx: int) -> FoundTest:
-    attributes = []
-    # Attributes may also come before the tag, as in #[test] then the tag.
-    # Only one-line attributes are read in this direction.
-    i = tag_idx - 1
-    while i >= 0 and (lines[i].lstrip().startswith("#[") or _COMMENT_RE.match(lines[i])):
-        if lines[i].lstrip().startswith("#["):
-            attributes.append(lines[i].strip())
-        i -= 1
-    i = tag_idx + 1
-    while i < len(lines):
-        if lines[i].lstrip().startswith("#"):
-            attribute, i = _read_rust_attribute(lines, i)
-            attributes.append(attribute)
-        elif _COMMENT_RE.match(lines[i]):
-            i += 1
-        else:
-            break
-    # #[ignore] excludes the tag even above a test the scan doesn't recognize.
-    excluded_by = "ignore" if any(_RUST_IGNORE_RE.match(a) for a in attributes) else None
-    fn = _RUST_FN_RE.match(lines[i]) if i < len(lines) else None
-    if fn is None or not any(_RUST_TEST_RE.match(a) for a in attributes):
-        return None, tag_idx, excluded_by
-    return fn["name"], i, excluded_by
-
-
-def _js_test_below(lines: list[str], tag_idx: int) -> FoundTest:
-    i = tag_idx + 1
-    while i < len(lines) and _COMMENT_RE.match(lines[i]):
-        i += 1
-    call = _JS_TEST_RE.match(lines[i]) if i < len(lines) else None
-    if call is None:
-        return None, tag_idx, None
-    mods = [m.strip() for m in call["mods"].split(".") if m.strip()]
-    # Prettier may wrap the title onto the next line, and an it.each table can run
-    # for dozens of lines before it.
-    following = "\n".join([lines[i][call.end() :], *lines[i + 1 :]])
-    name = _js_title(following, mods) or f"{call['fn']} at line {i + 1}"
-    if call["fn"].startswith("x"):
-        excluded_by = call["fn"]
-    else:
-        excluded_by = next((m for m in mods if m in _JS_EXCLUDING_MODS), None)
-    return name, i, excluded_by
-
-
-def scan_comment_tags(path: str, text: str) -> Scan:
-    test_below = _rust_test_below if path.endswith(".rs") else _js_test_below
-    lines = text.splitlines()
+def scan_file(path: str, source: bytes) -> Scan:
+    syntax = SYNTAXES[os.path.splitext(path)[1]]
+    root = Parser(syntax.language).parse(source).root_node
+    tests = find_tests(root, syntax)
     result = Scan()
-    for i, line in enumerate(lines):
-
-        # Find a tag
-        tag = _COMMENT_TAG_RE.match(line)
-        if not tag:
+    for tag in syntax.tag.finditer(source):
+        node = root.descendant_for_byte_range(*tag.span("tag"))
+        line = source.count(b"\n", 0, tag.start("tag")) + 1
+        if syntax.tag_node not in node.type:
+            # It's in a string, for example, unless a syntax error only makes it look that way.
+            if root.has_error:
+                message = f"this may be a {syntax.tag_name}, but the file has a syntax error"
+                result.errors.append(Problem(path, line, message))
+            else:
+                message = f"ignored, since this isn't a {syntax.tag_name}"
+                result.warnings.append(Problem(path, line, message))
             continue
 
         # Sanity check the tag
-        values = [value for value in re.split(r"[\s,]+", tag["ids"]) if value]
-        ids = [value for value in values if ID_RE.fullmatch(value)]
+        values = re.findall(r"[^\s,]+", (tag["ids"] or b"").decode(errors="replace"))
+        ids = [value.strip("'\"") for value in values if ID_RE.fullmatch(value.strip("'\""))]
+        bad = [value.replace('"', "'") for value in values if value.strip("'\"") not in ids]
         if not values:
-            result.errors.append(Problem(path, i + 1, f"this {TAG}: tag has no mitigation IDs"))
-        if len(ids) < len(values):
-            bad = ", ".join(value for value in values if value not in ids)
-            result.errors.append(
-                Problem(path, i + 1, f"not a mitigation ID (like MITIG1) in this {TAG}: tag: {bad}")
-            )
+            message = f"this {syntax.tag_name} has no mitigation IDs"
+            result.errors.append(Problem(path, line, message))
+        if bad and syntax.tag_node == "comment":
+            bad = [", ".join(bad)]
+        for value in bad:
+            message = f"not a mitigation ID (like MITIG1) in this {syntax.tag_name}: {value}"
+            result.errors.append(Problem(path, line, message))
 
-        # Find the test it tags
-        name, index, excluded_by = test_below(lines, i)
-        if name is None:
+        # Find the tests it applies to
+        while node and node.id not in tests:
+            node = node.parent
+        if not node:
             # The tag still counts, but add a warning about not finding a test
-            name = f"tag at line {i + 1}"
-            result.warnings.append(
-                Problem(
-                    path,
-                    i + 1,
-                    f"no recognized test directly below this {TAG}: tag (a #[test]-style "
-                    f'fn, or an it, test, describe, or suite call), so it counts as "{name}"',
-                )
+            name = f"tag at line {line}"
+            message = (
+                f"no recognized test directly below this {syntax.tag_name} "
+                f'({syntax.expected}), so it counts as "{name}"'
             )
-
+            result.warnings.append(Problem(path, line, message))
         for mitigation in ids:
-            result.tests.append(TaggedTest(mitigation, path, name, index + 1, excluded_by))
+            for name, test_line, excluded_by in tests[node.id] if node else [(name, line, None)]:
+                result.tests.append(TaggedTest(mitigation, path, name, test_line, excluded_by))
 
     # Drop repeats, such as the same ID tagged twice above one test.
     result.tests = list(dict.fromkeys(result.tests))
@@ -401,15 +286,9 @@ def scan_commit(repo: str, rev: str) -> Scan:
     out = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}")
     commit = out.decode().strip()
     scan = Scan(commit=commit)
-    # Matching the mark rather than the bare word keeps prose in a file this
-    # Python can't parse from failing the scan.
-    for path in _grep_files(repo, commit, f"pytest.mark.{TAG}", ["*.py"]):
-        found = scan_python(path, _git(repo, "cat-file", "blob", f"{commit}:{path}"))
-        scan.tests += found.tests
-        scan.errors += found.errors
-    for path in _grep_files(repo, commit, f"{TAG}:", ["*.rs", *JS_GLOBS]):
-        source = _git(repo, "cat-file", "blob", f"{commit}:{path}")
-        found = scan_comment_tags(path, source.decode("utf-8", errors="replace"))
+    globs = [f"*{extension}" for extension in SYNTAXES]
+    for path in _grep_files(repo, commit, TAG, globs):
+        found = scan_file(path, _git(repo, "cat-file", "blob", f"{commit}:{path}"))
         scan.tests += found.tests
         scan.errors += found.errors
         scan.warnings += found.warnings

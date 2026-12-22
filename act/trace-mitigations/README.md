@@ -15,7 +15,8 @@ which checks out the repo and runs this action.
 ### Python
 
 Add the `mitigates` mark to a test function or class, or to a module's or class's
-`pytestmark`. If you mark a class or module, every `test*` function inside it is tagged.
+`pytestmark`. If you mark a class or module, every `test*` function inside it is tagged. A
+mark on a single `pytest.param` tags the whole test.
 
 ```python
 @pytest.mark.mitigates("MITIG1", "MITIG2")
@@ -28,10 +29,11 @@ If your repo runs pytest with `--strict-markers`, you'll need to register the ma
 ### Rust and JS/TS
 
 Put a `mitigates:` comment directly above the test. In Rust the test is a `fn` with
-`#[test]` or a similar attribute like `#[tokio::test]`. In JS/TS it's an `it`, `test`,
-`describe`, or `suite` call, including forms like `it.each(...)`. Comments, other tags,
-and Rust attributes can go between the tag and the test, but a blank line or code can't.
-In Rust, attributes can also go above the tag.
+`#[test]` or a similar attribute like `#[tokio::test]` or `#[rstest]`. In JS/TS it's an
+`it` or `test` call, including forms like `it.each(...)`. Comments, other tags, blank
+lines, and Rust attributes can go between the tag and the test, but other code can't. In
+Rust, attributes can also go above the tag. If you tag a `describe` or a Rust `mod`, every
+test inside it is tagged.
 
 ```rust
 // mitigates: MITIG1, MITIG2
@@ -44,11 +46,8 @@ fn test_rejects_unknown_fields() {}
 it("rejects unknown fields", () => {});
 ```
 
-The scan reads these files line by line, so it doesn't know where a block ends. A tag on a
-`describe` counts as one test, and a tag on a Rust `mod` counts as one test named
-`tag at line N`.
-
-If the scan doesn't recognize what's below a tag (an `#[rstest]` fn or a `mod`, for
+The scan parses the files with [tree-sitter](https://tree-sitter.github.io/). If it
+doesn't recognize a test below a tag (it's above a helper, or a class without tests, for
 example), the tag is still counted as a test named `tag at line N`, and the action adds a
 warning on that line.
 
@@ -59,15 +58,15 @@ A tagged test doesn't count if it's skipped or expected to fail:
 - **Python:** the test, its class, or its module is marked `skip`, `skipif`, or `xfail`.
   Other marks, like `skip_in_prod`, are ignored.
 - **Rust:** the test has `#[ignore]` or `#[cfg_attr(..., ignore)]`.
-- **JS/TS:** the call is `xit`, `xtest`, or `xdescribe`, or uses `.skip`, `.todo`,
-  `.fails`, `.skipIf`, or `.runIf`.
+- **JS/TS:** the call, or a `describe` around it, is `xit`, `xtest`, or `xdescribe`, or
+  uses `.skip`, `.todo`, `.fails`, `.skipIf`, or `.runIf`.
 
 Conditional skips count as skipped too, since the scan has no way to evaluate the
 condition.
 
 The scan misses skips that happen at runtime, like `pytest.skip()` or marks passed through
-`pytest.param`. It also misses a skip on an enclosing `describe`, so a tagged `it` inside
-`describe.skip(...)` still counts.
+`pytest.param`. It also misses `#[ignore]` on a Rust test inside a macro, like
+`proptest!`.
 
 When `base` is set, the action fails if a mitigation had at least one test at base and has
 none at head (for example because its only test was deleted). If only some of a
@@ -75,9 +74,10 @@ mitigation's tests were removed, it shows up in the job summary but doesn't fail
 check. To remove a mitigation's last test on purpose, add `ID: reason` to
 `.github/mitigation-exceptions.txt` in the same pull request.
 
-At head, the check fails on a tagged file that can't be parsed, or on a `mitigates` mark
-or comment with a missing or malformed ID. At base, these are only warnings, so they can't
-block the pull request that fixes them.
+At head, the check fails on a `mitigates` mark or comment with a missing or malformed ID,
+or one that a syntax error may be hiding. At base, these are only warnings, so they can't
+block the pull request that fixes them. A tag in a string or in commented-out Python is
+ignored, with a warning.
 
 If `base` isn't in the checkout, the action fetches it from `origin`. The fetch doesn't
 use credentials, so this only works for public repos.
@@ -109,9 +109,10 @@ jobs:
 
 If your repo's zizmor config restricts unpinned `uses:`, allow this workflow there.
 
-To run the script or its tests locally:
+To run the script or its tests locally, with Python 3.11 or later:
 
 ```sh
+pip install -r act/trace-mitigations/requirements.txt  # in a virtual environment
 python3 act/trace-mitigations/trace_mitigations.py --path ../securedrop --base origin/develop
 python3 act/trace-mitigations/trace_mitigations.py --path ../securedrop \
     --repo-name freedomofpress/securedrop --json-output securedrop.json
